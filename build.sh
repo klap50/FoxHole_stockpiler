@@ -1,4 +1,4 @@
-python -m nuitka --standalone --follow-imports --enable-plugin=tk-inter --enable-plugin=numpy Stockpiler.py \
+python3 -m nuitka --standalone --follow-imports --enable-plugin=tk-inter --enable-plugin=numpy Stockpiler.py \
 && cp ./*.csv ./Stockpiler.dist \
 && cp ./Bmat.ico ./Stockpiler.dist \
 && cp -r ./CheckImages ./Stockpiler.dist \

@@ -1,4 +1,9 @@
 import os
+import sys
+import atexit
+# Reducir avisos de Qt/Wayland al usar cv2.imshow (Linux)
+if sys.platform != "win32":
+	os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 import os.path
 import time
 from tkinter import *
@@ -11,7 +16,32 @@ from pynput.mouse import Controller
 import glob
 import cv2
 import numpy as np
-from global_hotkeys import *
+
+def _cleanup_cv2():
+	try:
+		cv2.destroyAllWindows()
+	except Exception:
+		pass
+atexit.register(_cleanup_cv2)
+
+
+def _do_quit():
+	"""Cierre ordenado: detener hotkeys (pynput en Linux) y OpenCV antes de salir para evitar SIGSEGV."""
+	if sys.platform != "win32":
+		try:
+			stop_checking_hotkeys()
+		except Exception:
+			pass
+	try:
+		cv2.destroyAllWindows()
+	except Exception:
+		pass
+	StockpilerWindow.quit()
+
+if sys.platform == "win32":
+	from global_hotkeys import *
+else:
+	from linux_hotkeys import *
 import csv
 import re
 from requests.sessions import Request
@@ -19,7 +49,10 @@ import xlsxwriter
 from tksheet import Sheet
 import requests
 import threading
-import pygetwindow as gw
+if sys.platform == "win32":
+	import pygetwindow as gw
+else:
+	gw = None  # pygetwindow solo en Windows; en Linux no se detecta ventana Foxhole
 # import keyboard
 
 bestTextScale = 1.0
@@ -46,7 +79,7 @@ class items(object):
 	numbers = (('CheckImages//num0.png', "0"), ('CheckImages//num1.png', "1"), ('CheckImages//num2.png', "2"),
 			   ('CheckImages//num3.png', "3"), ('CheckImages//num4.png', "4"), ('CheckImages//num5.png', "5"),
 			   ('CheckImages//num6.png', "6"), ('CheckImages//num7.png', "7"), ('CheckImages//num8.png', "8"),
-			   ('CheckImages//num9.png', "9"), ('CheckImages//numk.png', "k+"))
+			   ('CheckImages//num9.png', "9"), ('CheckImages//numK.png', "k+"))
 	stockpilecontents = []
 	sortedcontents = []
 	slimcontents = []
@@ -72,6 +105,111 @@ def get_file_directory(file):
 	return os.path.dirname(os.path.abspath(file))
 
 
+def _grab_screen_wayland_grim(tmp):
+	"""Intenta captura con grim (wlr-screencopy). Solo funciona en Sway/Hyprland, no en GNOME."""
+	import subprocess
+	r = subprocess.run(["grim", tmp], capture_output=True, timeout=5, text=True)
+	if r.returncode != 0:
+		return None, (r.stderr or r.stdout or "").strip() or "código " + str(r.returncode)
+	if not os.path.isfile(tmp):
+		return None, "grim no creó el archivo"
+	img = Image.open(tmp).convert("RGB")
+	arr = np.array(img)[:, :, ::-1]
+	try:
+		os.remove(tmp)
+	except Exception:
+		pass
+	return arr, None
+
+
+def _grab_screen_wayland_portal():
+	"""Captura en GNOME Wayland vía xdg-desktop-portal. Usa script con Python del sistema (tiene dbus/gi)."""
+	import subprocess
+	import tempfile
+	script_dir = get_file_directory(__file__)
+	helper = os.path.join(script_dir, "wayland_portal_screenshot.py")
+	if not os.path.isfile(helper):
+		return None, "Falta wayland_portal_screenshot.py en " + script_dir
+	tmp = os.path.join(tempfile.gettempdir(), "stockpiler_screen.png")
+	system_python = "/usr/bin/python3"
+	if not os.path.isfile(system_python):
+		system_python = "python3"
+	try:
+		r = subprocess.run(
+			[system_python, helper, tmp],
+			capture_output=True,
+			timeout=15,
+			text=True,
+			cwd=script_dir,
+		)
+		if r.returncode != 0:
+			err = (r.stderr or r.stdout or "").strip() or "código " + str(r.returncode)
+			return None, err
+		if not os.path.isfile(tmp):
+			return None, "El portal no guardó la imagen"
+		img = Image.open(tmp).convert("RGB")
+		arr = np.array(img)[:, :, ::-1]
+		try:
+			os.remove(tmp)
+		except Exception:
+			pass
+		return arr, None
+	except subprocess.TimeoutExpired:
+		return None, "Portal no respondió en 15 s (acepta el permiso si salió un aviso)"
+	except FileNotFoundError:
+		return None, "Instala dependencias del sistema: sudo apt install python3-gi python3-dbus"
+	except Exception as e:
+		return None, str(e)
+
+
+def _grab_screen_wayland():
+	"""Captura en Wayland: grim (Sway/Hyprland) o portal (GNOME). Devuelve (array BGR, None) o (None, mensaje_error)."""
+	import tempfile
+	import shutil
+	tmp = os.path.join(tempfile.gettempdir(), "stockpiler_screen.png")
+	# 1) Probar grim (funciona en Sway/Hyprland, NO en GNOME)
+	if shutil.which("grim"):
+		arr, err = _grab_screen_wayland_grim(tmp)
+		if arr is not None:
+			return arr, None
+		# Si el error es wlr-screencopy, estamos en GNOME → intentar portal
+		if err and "wlr-screencopy" in err.lower():
+			arr, err2 = _grab_screen_wayland_portal()
+			if arr is not None:
+				return arr, None
+			return None, err2 or err
+		return None, "grim falló: " + (err or "unknown")
+	# 2) Sin grim, probar portal (GNOME)
+	return _grab_screen_wayland_portal()
+
+
+def grab_screen():
+	"""Captura toda la pantalla. Windows: ImageGrab. Linux: mss; en Wayland fallback a grim/gnome-screenshot."""
+	if sys.platform == "win32":
+		return np.array(ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True))
+	# Linux: mss (funciona en X11)
+	try:
+		import mss
+		with mss.mss() as sct:
+			mon = sct.monitors[0]
+			shot = sct.grab(mon)
+			arr = np.array(shot)[:, :, :3]
+			return arr
+	except Exception as e:
+		err_str = str(e).lower()
+		if "x get_image" in err_str or "xgetimage" in err_str or "xlib" in err_str:
+			# Wayland: mss no funciona; usar grim
+			arr, err_msg = _grab_screen_wayland()
+			if arr is not None:
+				return arr
+			logging.error(str(datetime.datetime.now()) + " grab_screen Wayland: " + str(err_msg))
+			raise RuntimeError(
+				err_msg + "\nO inicia sesión con 'GNOME on Xorg' en la pantalla de login."
+			) from e
+		logging.error(str(datetime.datetime.now()) + " grab_screen (mss) failed: " + str(e))
+		raise RuntimeError("Captura de pantalla fallida: " + str(e)) from e
+
+
 # Log cleanup of any contents of logs folder older than 7 days
 now = time.time()
 cutoff = now - (7 * 86400)
@@ -93,8 +231,9 @@ StockpilerWindow.title('Stockpiler ' + Version)
 StockpilerWindow.geometry("537x600")
 # Width locked since button array doesn't adjust dynamically
 StockpilerWindow.resizable(width=False, height=False)
-StockpilerWindow.iconbitmap(default='Bmat.ico')
-
+if sys.platform == "win32":
+	StockpilerWindow.iconbitmap(default='Bmat.ico')
+StockpilerWindow.protocol("WM_DELETE_WINDOW", _do_quit)
 
 
 class menu(object):
@@ -310,7 +449,7 @@ def GrabStockpileImage():
 
 	if (menu.experimentalResizing.get() == 1):
 		print("==============EXPERIMENTAL RESIZING==============")
-		window = gw.getWindowsWithTitle("War")
+		window = gw.getWindowsWithTitle("War") if gw else []
 		if (len(window) > 0):
 			foxhole_height = window[0].height - 39
 			foxhole_width = window[0].width - 16
@@ -321,7 +460,7 @@ def GrabStockpileImage():
 		height_ratio = foxhole_height / 1080
 		print(f"Screen Ratio to original 1920x1080: {width_ratio}x{height_ratio}")
 				
-	screen = np.array(ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True))
+	screen = grab_screen()
 	screen = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
 
 	numbox = cv2.imread('CheckImages//StateOf.png', cv2.IMREAD_GRAYSCALE)
@@ -366,11 +505,17 @@ def GrabStockpileImage():
 			findshirtC = cv2.imread('CheckImages//Default//86C.png', cv2.IMREAD_GRAYSCALE)
 			findshirt = cv2.imread('CheckImages//Default//86.png', cv2.IMREAD_GRAYSCALE)
 		else:
-			findshirtC = cv2.imread('CheckImages//Modded//86C.png', cv2.IMREAD_GRAYSCALE)
-			findshirt = cv2.imread('CheckImages//Modded//86.png', cv2.IMREAD_GRAYSCALE)
+			mod86C = 'CheckImages//Modded//86C.png'
+			mod86 = 'CheckImages//Modded//86.png'
+			findshirtC = cv2.imread(mod86C, cv2.IMREAD_GRAYSCALE) if os.path.exists(mod86C) else None
+			findshirt = cv2.imread(mod86, cv2.IMREAD_GRAYSCALE) if os.path.exists(mod86) else None
+			if findshirtC is None:
+				findshirtC = cv2.imread('CheckImages//Default//86C.png', cv2.IMREAD_GRAYSCALE)
+			if findshirt is None:
+				findshirt = cv2.imread('CheckImages//Default//86.png', cv2.IMREAD_GRAYSCALE)
 
 		# Shirts are always in the same spot in every stockpile, but might be single or crates
-		if (menu.experimentalResizing.get() == 1):
+		if (menu.experimentalResizing.get() == 1) and findshirtC is not None and findshirt is not None:
 			if (bestIconScale == None):
 				if (foxhole_height == 1080):
 					bestIconScale = 1.0
@@ -383,13 +528,13 @@ def GrabStockpileImage():
 			findshirtC = cv2.resize(findshirtC, (int(findshirtC.shape[1]*bestIconScale), int(findshirtC.shape[0]*bestIconScale)))
 			findshirt = cv2.resize(findshirt, (int(findshirt.shape[1]*bestIconScale), int(findshirt.shape[0]*bestIconScale)))
 		try:
-			resC = cv2.matchTemplate(screen, findshirtC, cv2.TM_CCOEFF_NORMED)
+			resC = cv2.matchTemplate(screen, findshirtC, cv2.TM_CCOEFF_NORMED) if findshirtC is not None else None
 		except Exception as e:
 			print("Exception: ", e)
 			print("Maybe you don't have the shirt crate")
 			logging.info(str(datetime.datetime.now()) + " Exception loading shirt crate icon in GrabStockpileImage " + str(e))
 		try:
-			res = cv2.matchTemplate(screen, findshirt, cv2.TM_CCOEFF_NORMED)
+			res = cv2.matchTemplate(screen, findshirt, cv2.TM_CCOEFF_NORMED) if findshirt is not None else None
 		except Exception as e:
 			print("Exception: ", e)
 			print("Maybe you don't have the individual shirt")
@@ -397,7 +542,7 @@ def GrabStockpileImage():
 		threshold = .99
 		FoundShirt = False
 		try:
-			if np.amax(res) > threshold:
+			if res is not None and np.amax(res) > threshold:
 				print("Found Shirts")
 				y, x = np.unravel_index(res.argmax(), res.shape)
 				FoundShirt = True
@@ -406,7 +551,7 @@ def GrabStockpileImage():
 			print("Don't have the individual shirts icon or not looking at a stockpile")
 			logging.info(str(datetime.datetime.now()) + " Exception finding individual shirt icon in GrabStockpileImage " + str(e))
 		try:
-			if np.amax(resC) > threshold:
+			if resC is not None and np.amax(resC) > threshold:
 				print("Found Shirt Crate")
 				y, x = np.unravel_index(resC.argmax(), resC.shape)
 				FoundShirt = True
@@ -449,7 +594,7 @@ def Learn(LearnInt, image):
 	try:
 		# OKAY, so you'll have to grab the whole screen, detect that thing in the upper left, then use that as a basis
 		# for cropping that full screenshot down to just the foxhole window
-		screen = np.array(ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True))
+		screen = grab_screen()
 		screen = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
 
 		numbox = cv2.imread('CheckImages//StateOf.png', cv2.IMREAD_GRAYSCALE)
@@ -457,14 +602,11 @@ def Learn(LearnInt, image):
 		threshold = .95
 		if np.amax(res) > threshold:
 			stateloc = np.where(res >= threshold)
-			if stateloc[0].astype(int) - 35 >= 0:
-				statey = stateloc[0].astype(int) - 35
-			else:
-				statey = 0
-			if stateloc[1].astype(int) - 35 >= 0:
-				statex = stateloc[1].astype(int) - 35
-			else:
-				statex = 0
+			# Usar solo la primera coincidencia (múltiples dan arrays y int() falla)
+			sy0 = int(stateloc[0].flat[0])
+			sx0 = int(stateloc[1].flat[0])
+			statey = sy0 - 35 if sy0 - 35 >= 0 else 0
+			statex = sx0 - 35 if sx0 - 35 >= 0 else 0
 			# If/when it moves to multiple resolutions, these hardcoded sizes will need to be variables
 			screen = screen[int(statey):int(statey) + resy, int(statex):int(statex) + resx]
 			print("It thinks it found the window position in Learn and is grabbing location: X:", str(statex), " Y:", str(statey))
@@ -590,7 +732,7 @@ def SearchImage(Pass, LearnImage):
 			
 			if (menu.experimentalResizing.get() == 1):
 				print("==============EXPERIMENTAL RESIZING==============")
-				window = gw.getWindowsWithTitle("War")
+				window = gw.getWindowsWithTitle("War") if gw else []
 				if (len(window) > 0):
 					foxhole_height = window[0].height - 39
 					foxhole_width = window[0].width - 16
@@ -603,7 +745,7 @@ def SearchImage(Pass, LearnImage):
 				
 			# OKAY, so you'll have to grab the whole screen, detect that thing in the upper left, then use that as a basis
 			# for cropping that full screenshot down to just the foxhole window
-			screen = np.array(ImageGrab.grab(bbox=None, include_layered_windows=False, all_screens=True))
+			screen = grab_screen()
 			screen = cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
 
 			numbox = cv2.imread('CheckImages//StateOf.png', cv2.IMREAD_GRAYSCALE)
@@ -658,18 +800,22 @@ def SearchImage(Pass, LearnImage):
 			logging.info(str(datetime.datetime.now()) + " Failed Grabbing the screen in SearchImage " + str(e))
 	garbage = "blah"
 	args = (screen, garbage)
-	# Threading commands are generated via text since each thread needs a distinct name, created using threadcounter
-	threadcounter = "t" + str(threadnum)
-	# print(threadcounter)
-	logging.info(str(datetime.datetime.now()) + " Starting scan thread: " + str(threadcounter))
-	threadingthread = threadcounter + " = threading.Thread(target = ItemScan, args = args)"
-	threadingdaemon = threadcounter + ".daemon = True"
-	threadingstart = threadcounter + ".start()"
-	# print(threadnum)
-	exec(threadingthread)
-	exec(threadingdaemon)
-	exec(threadingstart)
-	threadnum += 1
+	# En Linux evitamos hilos para ItemScan porque OpenCV + threads pueden provocar SIGSEGV al terminar.
+	if sys.platform != "win32":
+		ItemScan(*args)
+	else:
+		# Threading commands are generated via text since each thread needs a distinct name, created using threadcounter
+		threadcounter = "t" + str(threadnum)
+		# print(threadcounter)
+		logging.info(str(datetime.datetime.now()) + " Starting scan thread: " + str(threadcounter))
+		threadingthread = threadcounter + " = threading.Thread(target = ItemScan, args = args)"
+		threadingdaemon = threadcounter + ".daemon = True"
+		threadingstart = threadcounter + ".start()"
+		# print(threadnum)
+		exec(threadingthread)
+		exec(threadingdaemon)
+		exec(threadingstart)
+		threadnum += 1
 
 
 def ItemScan(screen, garbage):
@@ -698,26 +844,24 @@ def ItemScan(screen, garbage):
 
 			
 	else:
-		try:
-			findshirtC = cv2.imread('CheckImages//Modded//86C.png', cv2.IMREAD_GRAYSCALE)
-		except Exception as e:
-			print("Exception: ", e)
-			print("You don't have the Shirt crate yet in ItemScan")
-			logging.info(str(datetime.datetime.now()) + " Failed loading modded shirt crate icon in ItemScan " + str(e))
-		try:
-			findshirt = cv2.imread('CheckImages//Modded//86.png', cv2.IMREAD_GRAYSCALE)
-		except Exception as e:
-			print("Exception: ", e)
-			print("You don't have the individual Shirt yet in ItemScan")
-			logging.info(str(datetime.datetime.now()) + " Failed loading modded individual shirt icon in ItemScan " + str(e))
+		mod86C = 'CheckImages//Modded//86C.png'
+		mod86 = 'CheckImages//Modded//86.png'
+		findshirtC = cv2.imread(mod86C, cv2.IMREAD_GRAYSCALE) if os.path.exists(mod86C) else None
+		findshirt = cv2.imread(mod86, cv2.IMREAD_GRAYSCALE) if os.path.exists(mod86) else None
+		if findshirtC is None:
+			findshirtC = cv2.imread('CheckImages//Default//86C.png', cv2.IMREAD_GRAYSCALE)
+		if findshirt is None:
+			findshirt = cv2.imread('CheckImages//Default//86.png', cv2.IMREAD_GRAYSCALE)
 	try:
-		if (resC == None): resC = cv2.matchTemplate(screen, findshirtC, cv2.TM_CCOEFF_NORMED)
+		if findshirtC is not None and resC is None:
+			resC = cv2.matchTemplate(screen, findshirtC, cv2.TM_CCOEFF_NORMED)
 	except Exception as e:
 		print("Exception: ", e)
 		print("Looks like you're missing the shirt crate in ItemScan")
 		logging.info(str(datetime.datetime.now()) + " Maybe missing shirt crate icon in ItemScan " + str(e))
 	try:
-		res = cv2.matchTemplate(screen, findshirt, cv2.TM_CCOEFF_NORMED)
+		if findshirt is not None:
+			res = cv2.matchTemplate(screen, findshirt, cv2.TM_CCOEFF_NORMED)
 	except Exception as e:
 		print("Exception: ", e)
 		print("Looks like you're missing the individual shirts in ItemScan")
@@ -725,7 +869,7 @@ def ItemScan(screen, garbage):
 	threshold = .9
 	FoundShirt = False
 	try:
-		if np.amax(res) > threshold:
+		if res is not None and np.amax(res) > threshold:
 			print("Found Shirts")
 			y, x = np.unravel_index(res.argmax(), res.shape)
 			FoundShirt = True
@@ -734,7 +878,7 @@ def ItemScan(screen, garbage):
 		print("Don't have the individual shirts icon or not looking at a stockpile in ItemScan")
 		logging.info(str(datetime.datetime.now()) + " Don't have the individual shirts icon or not looking at a stockpile in ItemScan " + str(e))
 	try:
-		if np.amax(resC) > threshold:
+		if resC is not None and np.amax(resC) > threshold:
 			print("Found Shirt Crate")
 			#print(np.amax(resC))
 			y, x = np.unravel_index(resC.argmax(), resC.shape)
@@ -765,12 +909,12 @@ def ItemScan(screen, garbage):
 	LastStockpile = screen
 
 	# Image clips for each type of stockpile should be in this array below
-	StockpileTypes = (('CheckImages//Seaport.png', 'Seaport', 0), ('Checkimages//StorageDepot.png', 'Storage Depot', 1),
-					  ('Checkimages//Outpost.png', 'Outpost', 2), ('Checkimages//Townbase.png', 'Town Base', 3),
-					  ('Checkimages//RelicBase.png', 'Relic Base', 4),
-					  ('Checkimages//BunkerBase.png', 'Bunker Base', 5),
-					  ('Checkimages//Encampment.png', 'Encampment', 6),
-					  ('Checkimages//SafeHouse.png', 'Safe House', 7))
+	StockpileTypes = (('CheckImages//Seaport.png', 'Seaport', 0), ('CheckImages//StorageDepot.png', 'Storage Depot', 1),
+					  ('CheckImages//Outpost.png', 'Outpost', 2), ('CheckImages//TownBase.png', 'Town Base', 3),
+					  ('CheckImages//RelicBase.png', 'Relic Base', 4),
+					  ('CheckImages//BunkerBase.png', 'Bunker Base', 5),
+					  ('CheckImages//Encampment.png', 'Encampment', 6),
+					  ('CheckImages//SafeHouse.png', 'Safe House', 7))
 	# Check cropped stockpile image for each location type image
 	FoundStockpileType = None
 	FoundStockpileTypeName = None
@@ -780,6 +924,8 @@ def ItemScan(screen, garbage):
 	for image in StockpileTypes:
 		try:
 			findtype = cv2.imread(image[0], cv2.IMREAD_GRAYSCALE)
+			if findtype is None:
+				continue
 			if menu.debug.get() == 1:
 				cv2.imshow("Looking for this", findtype)
 				cv2.waitKey(0)
@@ -802,17 +948,18 @@ def ItemScan(screen, garbage):
 			FoundStockpileType = None
 			ThisStockpileName = None
 			logging.info(str(datetime.datetime.now()) + " Probably not looking at a stockpile or don't have the game open.")
-			logging.info(str(datetime.datetime.now()) + " Looked for: ", str(image) + str(e))
+			logging.info(str(datetime.datetime.now()) + " Looked for: " + str(image) + " " + str(e))
 			pass
 	
 	if (FoundStockpileType != None):
 		if FoundStockpileTypeName == "Seaport" or FoundStockpileTypeName == "Storage Depot":
 			findtab = cv2.imread('CheckImages//Tab.png', cv2.IMREAD_GRAYSCALE)
-			if (menu.experimentalResizing.get() == 1): findtab = cv2.resize(findtab, (int(findtab.shape[1]*bestTextScale), int(findtab.shape[0]*bestTextScale)))
-			res = cv2.matchTemplate(stockpile, findtab, cv2.TM_CCOEFF_NORMED)
+			if findtab is not None:
+				if (menu.experimentalResizing.get() == 1): findtab = cv2.resize(findtab, (int(findtab.shape[1]*bestTextScale), int(findtab.shape[0]*bestTextScale)))
+				res = cv2.matchTemplate(stockpile, findtab, cv2.TM_CCOEFF_NORMED)
 			tabthreshold = .6
 			cv2.imwrite('stockpile.jpg', stockpile)
-			if np.amax(res) > tabthreshold:
+			if findtab is not None and np.amax(res) > tabthreshold:
 				print("Found the Tab")
 				y, x = np.unravel_index(res.argmax(), res.shape)
 				# Seaports and Storage Depots have the potential to have named stockpiles, so grab the name
@@ -846,9 +993,27 @@ def ItemScan(screen, garbage):
 							cv2.imwrite('Stockpiles//' + NewStockpileName + ' image.png', stockpile)
 						ThisStockpileName = NewStockpileName
 			else:
-				# It's not a named stockpile, so just call it by the type of location (Bunker Base, Encampment, etc)
+				# Tab not found (Linux/modded UI, o stockpile público sin pestaña):
+				# en vez de forzar siempre el nombre genérico, ofrecemos al usuario
+				# la posibilidad de darle un nombre manual al stockpile.
 				print("Didn't find the Tab, so it looks like it's not a named stockpile")
-				ThisStockpileName = FoundStockpileTypeName
+				try:
+					# Usamos la imagen completa del stockpile como referencia visual en el popup
+					newstockpopup(stockpile)
+					PopupWindow.wait_window()
+					# Si el usuario deja el nombre vacío o pone 'public', caemos al comportamiento antiguo
+					if NewStockpileName == "" or NewStockpileName.lower() == "public":
+						ThisStockpileName = FoundStockpileTypeName
+					else:
+						# Guardamos una imagen asociada a este nuevo nombre para futuras coincidencias
+						cv2.imwrite('Stockpiles//' + NewStockpileName + '.png', stockpile)
+						if menu.ImgExport.get() == 1:
+							cv2.imwrite('Stockpiles//' + NewStockpileName + ' image.png', stockpile)
+						ThisStockpileName = NewStockpileName
+				except Exception as e:
+					# Si por algún motivo el popup falla, volvemos al comportamiento original
+					print("Exception while naming stockpile without Tab:", e)
+					ThisStockpileName = FoundStockpileTypeName
 		else:
 			# It's not a named stockpile, so just call it by the type of location (Bunker Base, Encampment, etc)
 			print("Not a named stockpile, it's a Bunker Base, Encampment, something like that")
@@ -909,6 +1074,8 @@ def ItemScan(screen, garbage):
 			numbers = {}
 			for number in items.numbers:
 				findnum = cv2.imread(number[0], cv2.IMREAD_GRAYSCALE)
+				if findnum is None:
+					continue
 				if (menu.experimentalResizing.get() == 1 and bestIconScale != 1.0):
 					findnum = cv2.resize(findnum, (int(findnum.shape[1] * bestIconScale), int(findnum.shape[0] * bestIconScale)))
 				numbers[number[1]] = findnum
@@ -920,8 +1087,11 @@ def ItemScan(screen, garbage):
 					if os.path.exists(image[1]):
 						try:
 							findimage = cv2.imread(image[1], cv2.IMREAD_GRAYSCALE)
+							if findimage is None:
+								continue
 							if (menu.experimentalResizing.get() == 1 and bestIconScale != 1.0): findimage = cv2.resize(findimage, (int(findimage.shape[1] * bestIconScale), int(findimage.shape[0] * bestIconScale)), interpolation=cv2.INTER_LANCZOS4)
-							
+							if findimage.shape[0] > stockpile.shape[0] or findimage.shape[1] > stockpile.shape[1]:
+								continue
 							res = cv2.matchTemplate(stockpile, findimage, cv2.TM_CCOEFF_NORMED)
 							
 							#if (image[0] == "46"):
@@ -940,9 +1110,12 @@ def ItemScan(screen, garbage):
 								numberlist = []
 								numberarea = stockpile[int(y+8*bestTextScale):int(y+28*bestTextScale), int(x+45*bestTextScale):int(x+87*bestTextScale)]
 								for number in items.numbers:
-									# Clip the area where the stock number will be
-									
-									resnum = cv2.matchTemplate(numberarea, numbers[number[1]], cv2.TM_CCOEFF_NORMED)
+									if number[1] not in numbers or numbers[number[1]] is None:
+										continue
+									templ = numbers[number[1]]
+									if templ.shape[0] > numberarea.shape[0] or templ.shape[1] > numberarea.shape[1]:
+										continue
+									resnum = cv2.matchTemplate(numberarea, templ, cv2.TM_CCOEFF_NORMED)
 									threshold = .9
 									numloc = np.where(resnum >= threshold)
 									# It only looks for up to 3 of each number for each item, since after that it would be a "k+" scenario, which never happens in stockpiles
@@ -1087,10 +1260,13 @@ def ItemScan(screen, garbage):
 
 
 def LearnOrNot():
-	if menu.Learning.get() == 0:
-		SearchImage("", "")
-	else:
-		Learn(0, "img")
+	# El hotkey se dispara en un hilo secundario; Tk/cv2 deben ejecutarse en el hilo principal.
+	def _run():
+		if menu.Learning.get() == 0:
+			SearchImage("", "")
+		else:
+			Learn(0, "img")
+	StockpilerWindow.after(0, _run)
 
 
 def newstockpopup(image):
@@ -1507,6 +1683,7 @@ def CreateButtons(self):
 	ColonialButton.grid(row=menu.iconrow, column=1, columnspan=1, pady=5)
 	ColonialButton_ttp = CreateToolTip(ColonialButton, 'Enable/Disable Colonial-only Items')
 	menu.iconrow += 1
+	btn = None
 	for i in range(len(sortedicons)):
 		# print("comparison", str(icons[i][2]), str(menu.lastcat))
 		if str(sortedicons[i][2]) != str(menu.lastcat):
@@ -1560,14 +1737,15 @@ def CreateButtons(self):
 			itembtnttp = ("item" + str(counter) + "_ttp = CreateToolTip(btn, '" + tooltiptext + "')")
 			exec(itembtnttp)
 			menu.itembuttons.extend((btn, sortedicons[i][0], sortedicons[i][2]))
-	QuitButton = ttk.Button(FilterFrame, text="Quit", style="EnabledButton.TButton", command=lambda: StockpilerWindow.quit())
+	QuitButton = ttk.Button(FilterFrame, text="Quit", style="EnabledButton.TButton", command=_do_quit)
 	QuitButton.grid(row=500, column=0, columnspan=10, sticky="NSEW")
 	FilterFrame.update()
 	#widget_x1, widget_y1 = QuitButton.winfo_rootx(), QuitButton.winfo_rooty()
 	#print(widget_x1, widget_y1, StockpilerWindow.winfo_rootx(), StockpilerWindow.winfo_rooty())
 	#print(widget_y1 - StockpilerWindow.winfo_rooty() - 685)
 	try:
-		print("create_window height for Filter canvas should be roughly:", str(btn.winfo_y()-505))
+		if btn is not None:
+			print("create_window height for Filter canvas should be roughly:", str(btn.winfo_y()-505))
 	except Exception as e:
 		print("Exception: ", e)
 		print("Might not be any buttons")
